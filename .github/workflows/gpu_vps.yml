@@ -20,12 +20,31 @@ jobs:
   create-gpu-vm:
     runs-on: ubuntu-latest
     timeout-minutes: 720
+    permissions:
+      contents: 'read'
+      id-token: 'write'
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Debug - Check if secrets exist
+        run: |
+          if [ -z "${{ secrets.GCP_PROJECT_ID }}" ]; then
+            echo "ERROR: GCP_PROJECT_ID is not set"
+            exit 1
+          fi
+          if [ -z "${{ secrets.GCP_SA_KEY }}" ]; then
+            echo "ERROR: GCP_SA_KEY is not set"
+            exit 1
+          fi
+          echo "Secrets are present"
+          echo "Project ID length: ${#PROJECT_ID}"
+        env:
+          PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+
       - name: Authenticate to Google Cloud
+        id: auth
         uses: google-github-actions/auth@v2
         with:
           credentials_json: ${{ secrets.GCP_SA_KEY }}
@@ -35,6 +54,12 @@ jobs:
         uses: google-github-actions/setup-gcloud@v2
         with:
           project_id: ${{ secrets.GCP_PROJECT_ID }}
+
+      - name: Verify authentication
+        run: |
+          gcloud auth list
+          gcloud config list
+          gcloud projects describe ${{ secrets.GCP_PROJECT_ID }}
 
       - name: Create GPU VM Instance
         run: |
@@ -62,9 +87,11 @@ jobs:
 
       - name: Wait for VM to be ready
         run: |
+          echo "Waiting for VM to initialize..."
           sleep 180
-          gcloud compute instances get-serial-port-output gpu-tmate-vm \
-            --zone=${{ github.event.inputs.zone }} | tail -50 || true
+          gcloud compute instances describe gpu-tmate-vm \
+            --zone=${{ github.event.inputs.zone }} \
+            --format='get(status,networkInterfaces[0].accessConfigs[0].natIP)'
 
       - name: Get Tmate SSH Connection
         run: |
@@ -73,15 +100,27 @@ jobs:
             --format='get(networkInterfaces[0].accessConfigs[0].natIP)')
           
           echo "VM External IP: $VM_IP"
-          echo "VM_IP=$VM_IP" >> $GITHUB_ENV
           
+          # Try HTTP first
           sleep 60
-          curl http://$VM_IP:8080/tmate_ssh.txt || echo "Could not fetch tmate info"
-          curl http://$VM_IP:8080/tmate_web.txt || echo "Could not fetch web info"
+          curl http://$VM_IP:8080/tmate_ssh.txt && echo "" || echo "HTTP fetch failed, trying SSH..."
+          
+          # Fallback to SSH
+          if ! curl -s http://$VM_IP:8080/tmate_ssh.txt; then
+            echo "Fetching via gcloud SSH..."
+            gcloud compute ssh gpu-tmate-vm \
+              --zone=${{ github.event.inputs.zone }} \
+              --command="cat /tmp/tmate_ssh.txt 2>/dev/null; echo '---'; cat /tmp/tmate_web.txt 2>/dev/null" \
+              --quiet || echo "SSH fetch also failed"
+          fi
 
       - name: Keep alive - Polling loop
         run: |
-          echo "Tmate session is active. VM will be destroyed when this job ends."
+          echo "========================================="
+          echo "Tmate session is active"
+          echo "VM will be destroyed when this job ends"
+          echo "Check logs above for SSH connection info"
+          echo "========================================="
           for i in {1..360}; do
             sleep 60
             echo "Session alive: $i minutes elapsed"
@@ -90,6 +129,7 @@ jobs:
       - name: Cleanup - Destroy VM
         if: always()
         run: |
+          echo "Cleaning up..."
           gcloud compute instances delete gpu-tmate-vm \
             --zone=${{ github.event.inputs.zone }} \
-            --quiet || true
+            --quiet || echo "VM already deleted or not found"
