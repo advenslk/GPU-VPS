@@ -1,0 +1,35 @@
+name: GPU VPS Runner
+
+on:
+  workflow_dispatch:
+    inputs:
+      command:
+        description: 'Command to run on GPU'
+        required: true
+        default: 'nvidia-smi'
+  push:
+    branches: [ main ]
+
+jobs:
+  gpu-job:
+    runs-on: [self-hosted, linux, x64, gpu]   # Adjust labels to match your runner
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Verify GPU access
+        run: |
+          nvidia-smi
+          nvcc --version || echo "CUDA toolkit not found"
+          python --version || true
+
+      - name: Install dependencies (optional)
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu118
+
+      - name: Run user command
+        run: ${{ github.event.inputs.command || 'nvidia-smi' }}
+        shell: bash
